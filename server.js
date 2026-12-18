@@ -35,13 +35,15 @@ const PUNCH_DMG = 14;
 const MAX_BOTS = 40;
 const MAX_ITEMS = 600;
 const HEAL_PER_SEC = 40;
-const PID_RE = /^LPF-[A-F0-9]{8}$/;
+const PID_RE = /^[A-Z0-9]{6,12}$/;
+const PLAY_MODES = { cs: true, treino: true, ranqueada: true };
+const normPid = (v) => String(v == null ? '' : v).toUpperCase().replace(/[^A-Z0-9]/g, '');
 const CODE_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 
 const rooms = new Map(); // código -> sala
 const sessions = new Map(); // id do socket -> sessão
-const accounts = new Map(); // LPF-ID -> { id, name, friends, incoming, outgoing }
-const onlineByPid = new Map(); // LPF-ID -> id do socket
+const accounts = new Map(); // ID da conta -> { id, name, friends, incoming, outgoing }
+const onlineByPid = new Map(); // ID da conta -> id do socket
 
 /* ---------- utilidades ---------- */
 
@@ -199,7 +201,7 @@ function joinRoom(sess, room, evt) {
   }
   sendRoomUpdate(room);
   // Quem entra numa partida já iniciada recebe a mesma seed e entra no mundo do líder.
-  if (fresh && room.started) sess.sock.emit('match-start', { mode: room.mode, seed: room.seed });
+  if (fresh && room.started) sess.sock.emit('match-start', { mode: room.play, seed: room.seed, humans: room.members.size });
 }
 
 /* ---------- validação de estado ---------- */
@@ -344,6 +346,7 @@ io.on('connection', (socket) => {
     hp: 100,
     alive: true,
     stateAt: 0,
+    acc: false,
     rl: {},
   };
   sessions.set(socket.id, sess);
@@ -363,9 +366,10 @@ io.on('connection', (socket) => {
 
   /* identidade */
   on('register-player', (d) => {
-    const pid = String(d && d.id ? d.id : '');
+    const pid = normPid(d && d.id);
     if (!PID_RE.test(pid)) return;
     sess.name = sanitizeName(d.name);
+    sess.acc = !!d.acc;
     const prev = onlineByPid.get(pid);
     if (prev && prev !== sess.sid) {
       const old = sessions.get(prev);
@@ -395,6 +399,7 @@ io.on('connection', (socket) => {
       members: new Set(),
       started: false,
       seed: 0,
+      play: 'cs',
     };
     rooms.set(room.code, room);
     joinRoom(sess, room, 'room-created');
@@ -413,17 +418,36 @@ io.on('connection', (socket) => {
 
   on('leave-room', () => leaveRoom(sess));
 
-  on('start-match', () => {
+  on('start-match', (d) => {
     const room = currentRoom(sess);
-    if (!room) return partyErr('Entre em uma equipe antes de iniciar.');
+    if (!room) return partyErr('Crie uma equipe antes de iniciar.');
     if (room.leader !== sess.sid) return partyErr('Só o líder pode iniciar a partida.');
-    room.started = true;
-    room.seed = 1 + Math.floor(Math.random() * 2147483646);
-    for (const s of membersOf(room)) {
-      s.hp = 100;
-      s.alive = true;
+    const play = d && typeof d.mode === 'string' ? d.mode : 'cs';
+    if (!Object.prototype.hasOwnProperty.call(PLAY_MODES, play)) return partyErr('Modo de jogo inválido.');
+    const members = membersOf(room);
+    if (play === 'ranqueada' && members.some((m) => !m.acc)) {
+      return partyErr('A ranqueada exige conta em todos os membros da equipe.');
     }
-    io.to(roomChan(room.code)).emit('match-start', { mode: room.mode, seed: room.seed });
+    room.started = true;
+    room.play = play;
+    room.seed = 1 + Math.floor(Math.random() * 2147483646);
+    for (const m of members) {
+      m.hp = 100;
+      m.alive = true;
+    }
+    io.to(roomChan(room.code)).emit('match-start', { mode: play, seed: room.seed, humans: members.length });
+  });
+
+  // Tamanho da equipe (Duo ou Squad) muda só pelo líder, e só se couber quem já está lá.
+  on('set-party-size', (d) => {
+    const room = currentRoom(sess);
+    if (!room) return partyErr('Você não está em uma equipe.');
+    if (room.leader !== sess.sid) return partyErr('Só o líder muda o tamanho da equipe.');
+    const size = d && (d.size || d.mode);
+    if (size !== 'duo' && size !== 'squad') return partyErr('Tamanho de equipe inválido.');
+    if (room.members.size > (size === 'duo' ? 2 : 4)) return partyErr('A equipe tem mais gente do que esse tamanho.');
+    room.mode = size;
+    sendRoomUpdate(room);
   });
 
   /* estado dos jogadores */
@@ -589,7 +613,7 @@ io.on('connection', (socket) => {
   on('send-friend-request', (d) => {
     const acc = me();
     if (!acc) return socialErr('Entre no jogo para usar amigos.');
-    const tid = String(d && d.targetId ? d.targetId : '').toUpperCase();
+    const tid = normPid(d && d.targetId);
     if (!PID_RE.test(tid)) return socialErr('ID inválido. Confira e tente de novo.');
     if (tid === acc.id) return socialErr('Você não pode adicionar a si mesmo.');
     const target = accounts.get(tid);
